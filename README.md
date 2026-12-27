@@ -132,12 +132,13 @@ PCA9685 channels:
 3. Join the WiFi **BipedBot** (password `walker1234`) and open <http://192.168.4.1>,
    or use the Serial Monitor at 115200 baud.
 
-Serial commands: `c` centre · `k` check signs · `s` stand · `w` walk · `f` fast walk · `p` stop walking · `x` relax.
+Serial commands: `c` centre · `k` check signs · `s` stand · `w` walk · `f` fast walk · `h` short quick steps · `p` stop walking · `x` relax.
 
 | Preset | Cycle | Step | Speed |
 |---|---|---|---|
 | NATURAL (default) | 1.20 s | 36 mm | ≈ 50 mm/s |
 | QUICK | 1.15 s | 36 mm | ≈ 54 mm/s |
+| SHORT (`h`) | 0.66 s | 27 mm | ≈ 72 mm/s |
 
 ### First run (hold the robot in the air!)
 
@@ -150,6 +151,8 @@ Serial commands: `c` centre · `k` check signs · `s` stand · `w` walk · `f` f
 
 * **Weight limit ≈ 450 g for the whole robot.** At each weight shift the ankle-roll servo must hold roughly
   robot weight × 38 mm, and an MG90S (≈ 2 kg·cm) cannot do much more. Heavier robots will stall or overheat the roll servos.
+  Many MG90S lift less: people who tested theirs at about 5 V got 0.5 to 1.7 kg·cm. At 1.2 kg·cm the limit is 315 g, and the parts
+  in the bill of materials weigh about 400 g without a battery. Test one servo first, or use an MG92B (same size) for the two ankle rolls.
 * **It cannot run or jump.** MG90S servos are too slow and too weak.
 * **Not tested on hardware.** The gait and torque figures come from a simulation model written for this project.
   The firmware's gait maths were compared against that model on a PC; the WiFi / PCA9685 / web-server part of the
