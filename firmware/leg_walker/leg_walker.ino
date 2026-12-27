@@ -11,6 +11,7 @@
   PRESETS (tuned with a speed/torque model of the MG90S, 450 g robot)
     NATURAL  1.20 s cycle, 36 mm step, ~50 mm/s   (default - smoother, straighter knees)
     QUICK    1.15 s cycle, 36 mm step, ~54 mm/s   (bent knees, lower foot lift)
+    SHORT    0.66 s cycle, 27 mm step, ~72 mm/s   (steps before the body can fall sideways)
 
   WIRING
     NodeMCU D2 (GPIO4) -> PCA9685 SDA      NodeMCU D1 (GPIO5) -> PCA9685 SCL
@@ -21,7 +22,7 @@
 
   ARDUINO IDE: board "NodeMCU 1.0 (ESP-12E Module)", library "Adafruit PWM Servo Driver Library".
   USE: join WiFi "BipedBot" (password walker1234), open http://192.168.4.1
-       or Serial Monitor 115200:  c centre | k check signs | s stand | w walk | f fast walk | p stop walking | x relax
+       or Serial Monitor 115200:  c centre | k check signs | s stand | w walk | f fast walk | h short quick steps | p stop walking | x relax
 
   FIRST RUN (robot held in the air!): c -> fit horns -> k (watch each joint, flip signs in CFG if told to) -> s -> fix offsets
   until legs are straight and feet flat -> only then w.
@@ -46,6 +47,7 @@ const float HCOM = 90.0f;                    // centre of mass above the hip axi
 
 // ---------------------------------------------------------------- joints and servo map
 enum { HIP, YAW, KNEE_A, KNEE_B, ANK_P, ANK_R, TOE, NJ };
+enum Mode { RELAX, CENTER, STAND, WALK, STOPPING };  // up here: the Arduino IDE needs it before the first function
 struct Pose  { float j[2][NJ]; };                    // [0] = left leg, [1] = right leg, degrees
 struct Servo { uint8_t ch; int8_t sign; float off; };
 
@@ -61,12 +63,15 @@ const float SLEW_DPS = 300.0f;               // never command a servo faster tha
 const unsigned DT_MS = 20;                   // 50 Hz
 
 // ---------------------------------------------------------------- gait presets
-struct Gait { float T, S, H, lift, st; };    // cycle s, step mm, hip height mm, foot lift mm, stance fraction
-const Gait GAIT_NATURAL = {1.20f, 36.0f, 133.0f, 12.0f, 0.60f};
-const Gait GAIT_QUICK   = {1.15f, 36.0f, 130.0f, 10.0f, 0.58f};
+struct Gait {
+  float T, S, H, lift, st;                   // cycle s, step mm, hip height mm, foot lift mm, stance fraction
+  float bob, lean;                           // pelvis bob mm, forward torso lean deg
+  float roll, rollPhase;                     // sideways tilt: 1 = body right over the foot; phase in cycles, + = earlier
+};
+const Gait GAIT_NATURAL = {1.20f, 36.0f, 133.0f, 12.0f, 0.60f, 2.0f,  3.0f, 1.00f,  0.00f};
+const Gait GAIT_QUICK   = {1.15f, 36.0f, 130.0f, 10.0f, 0.58f, 2.0f,  3.0f, 1.00f,  0.00f};
+const Gait GAIT_SHORT   = {0.66f, 27.0f, 130.0f, 10.7f, 0.57f, 3.6f, -1.8f, 1.09f, -0.08f};   // searched in a physics simulation
 Gait GT = GAIT_NATURAL;
-const float BOB = 2.0f;                      // pelvis bob (mm)
-const float LEAN = 3.0f;                     // forward torso lean (deg)
 
 // ---------------------------------------------------------------- maths
 static float smoothf(float x) { if (x < 0) x = 0; if (x > 1) x = 1; return x * x * (3 - 2 * x); }
@@ -100,7 +105,7 @@ static void legTargets(float ph, float amp, float *out) {
     float s = ph / st;
     ax = S / 2 - S * s;
     float sn = sinf((float)M_PI * s);
-    az = -GT.H + BOB * amp * sn * sn;
+    az = -GT.H + GT.bob * amp * sn * sn;
   } else {                                                               // swing: Hermite path, speed matches ground speed at both ends
     float s = (ph - st) / (1 - st);
     float v = -S / (st * GT.T);                                          // mm/s of the ankle relative to the hip during stance
@@ -116,7 +121,7 @@ static void legTargets(float ph, float amp, float *out) {
   const float VT[6] = {0.0f, 0.0f, 10.0f, 3.0f, 0.0f, 0.0f};              // toe bends up for push-off
   float pitch = amp * keyed(ph, KP, VP, 7), th, knee, ank;
   legIK(ax, az, pitch, th, knee, ank);
-  out[HIP] = th - LEAN; out[KNEE_A] = out[KNEE_B] = knee; out[ANK_P] = ank;
+  out[HIP] = th - GT.lean; out[KNEE_A] = out[KNEE_B] = knee; out[ANK_P] = ank;
   out[TOE] = amp * keyed(ph, KT, VT, 6);
   out[YAW] = 0; out[ANK_R] = 0;
 }
@@ -124,7 +129,7 @@ static void legTargets(float ph, float amp, float *out) {
 static Pose poseAt(float t, float amp) {
   float ph = fmodf(t / GT.T, 1.0f);
   float A = atanf((SPACING / 2) / (ROLL_DROP + HCOM)) * 180.0f / (float)M_PI;      // tilt that puts the body over one foot
-  float roll = A * amp * sinf(2 * (float)M_PI * ph);                                // + = onto the LEFT foot; feet land when upright
+  float roll = GT.roll * A * amp * sinf(2 * (float)M_PI * (ph + GT.rollPhase));                                // + = onto the LEFT foot; feet land when upright
   Pose p;
   for (int l = 0; l < 2; l++) {
     legTargets(fmodf(ph + (l ? 0.5f : 0.0f), 1.0f), amp, p.j[l]);
@@ -172,7 +177,6 @@ static void releaseAll() { for (int c = 0; c < 16; c++) pwm.setPWM(c, 0, 4096); 
 static void centerAll()  { for (int l = 0; l < 2; l++) for (int j = 0; j < NJ; j++) { servoWrite(CFG[l][j].ch, 90); servoAng[l][j] = 90; } }
 
 // ---------------------------------------------------------------- state machine
-enum Mode { RELAX, CENTER, STAND, WALK, STOPPING };
 Mode mode = RELAX;
 Pose cur, blendFrom;
 unsigned long modeT0 = 0, blendT0 = 0, stopT0 = 0, lastTick = 0;
@@ -224,7 +228,7 @@ static void page() {
     "<meta name=viewport content='width=device-width'><style>a{display:block;margin:10px;padding:18px;"
     "background:#2b6cb0;color:#fff;font:22px sans-serif;text-align:center;text-decoration:none;border-radius:10px}</style>"
     "<a href=/center>1 CENTRE (90&deg;)</a><a href=/check>2 CHECK SIGNS</a><a href=/stand>3 STAND</a>"
-    "<a href=/walk>WALK</a><a href=/fast style='background:#2f855a'>WALK FAST</a><a href=/stop style='background:#b7791f'>STOP (graceful)</a>"
+    "<a href=/walk>WALK</a><a href=/fast style='background:#2f855a'>WALK FAST</a><a href=/short style='background:#2f855a'>WALK SHORT</a><a href=/stop style='background:#b7791f'>STOP (graceful)</a>"
     "<a href=/relax style='background:#c53030'>RELAX (limp)</a>");
 }
 static void route(const char *path, void (*fn)()) { server.on(path, [fn]() { fn(); server.sendHeader("Location", "/"); server.send(303); }); }
@@ -240,11 +244,12 @@ void setup() {
   server.on("/", page);
   route("/center", []() { setMode(CENTER); }); route("/stand", []() { setMode(STAND); });
   route("/walk", []() { startWalk(GAIT_NATURAL); }); route("/fast", []() { startWalk(GAIT_QUICK); });
+  route("/short", []() { startWalk(GAIT_SHORT); });
   route("/stop", []() { stopWalk(); }); route("/relax", []() { setMode(RELAX); });
   route("/check", []() { checkSigns(); });
   server.begin();
   if (ROBOT_MASS_G > 460) Serial.println("WARNING: robot heavier than ~450 g - the ankle-roll servos will stall during the weight shift.");
-  Serial.println("Ready: http://192.168.4.1   serial: c k s w f p x");
+  Serial.println("Ready: http://192.168.4.1   serial: c k s w f h p x");
 }
 
 void loop() {
@@ -253,6 +258,7 @@ void loop() {
     char c = Serial.read();
     if (c == 'c') setMode(CENTER); else if (c == 's') setMode(STAND);
     else if (c == 'w') startWalk(GAIT_NATURAL); else if (c == 'f') startWalk(GAIT_QUICK);
+    else if (c == 'h') startWalk(GAIT_SHORT);
     else if (c == 'p') stopWalk(); else if (c == 'x') setMode(RELAX); else if (c == 'k') checkSigns();
   }
   if (millis() - lastTick >= DT_MS) { lastTick = millis(); tick(); }
@@ -274,7 +280,7 @@ static void report(const char *label, const Gait &g) {
     }
     prev = p;
     float ph = fmodf(t / GT.T, 1.0f);
-    if (ph > 0.10f && ph < GT.st - 0.16f) { float e = fabsf((p.j[0][HIP] + LEAN) - p.j[0][KNEE_A] + p.j[0][ANK_P]); if (e > tiltErr) tiltErr = e; }
+    if (ph > 0.10f && ph < GT.st - 0.16f) { float e = fabsf((p.j[0][HIP] + GT.lean) - p.j[0][KNEE_A] + p.j[0][ANK_P]); if (e > tiltErr) tiltErr = e; }
   }
   printf("%s: T=%.2f S=%.0f H=%.0f lift=%.0f st=%.2f  speed %.0f mm/s\n", label, GT.T, GT.S, GT.H, GT.lift, GT.st, GT.S / (GT.st * GT.T));
   const char *n[NJ] = {"hip","yaw","knee","knee_b","ank_pitch","ank_roll","toe"};
@@ -285,6 +291,7 @@ static void report(const char *label, const Gait &g) {
 int main() {
   report("NATURAL", GAIT_NATURAL);
   report("QUICK  ", GAIT_QUICK);
+  report("SHORT  ", GAIT_SHORT);
   GT = GAIT_NATURAL; Pose s = standPose();
   printf("stand pose: hip %.1f knee %.1f ankle %.1f roll %.1f toe %.1f\n", s.j[0][HIP], s.j[0][KNEE_A], s.j[0][ANK_P], s.j[0][ANK_R], s.j[0][TOE]);
 }
